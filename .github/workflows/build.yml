@@ -76,7 +76,7 @@ jobs:
           IDX=https://packages.termux.dev/apt/termux-main
           curl -fsSL "$IDX/dists/stable/main/binary-aarch64/Packages" -o Packages
           pkginfo() { awk -v p="$1" -v key="$2" 'BEGIN{RS="";FS="\n"} { ok=0; val=""; for(i=1;i<=NF;i++){ if($i=="Package: "p) ok=1; if(index($i,key": ")==1) val=substr($i,length(key)+3) } if(ok){print val; exit} }' Packages; }
-          for pkg in proot libtalloc; do
+          for pkg in proot libtalloc libandroid-shmem; do
             F=$(pkginfo $pkg Filename); H=$(pkginfo $pkg SHA256)
             [ -n "$F" ] && [ -n "$H" ] || { echo "::error::package $pkg not found in Termux index"; exit 1; }
             curl -fsSL "$IDX/$F" -o $pkg.deb
@@ -89,9 +89,12 @@ jobs:
           cp "$U/bin/proot" "$JNI/libproot.so"
           cp "$U/libexec/proot/loader" "$JNI/libproot-loader.so"
           cp "$(readlink -f "$(ls $T/libtalloc.so* | head -1)")" "$JNI/libtalloc.so"
+          S=x-libandroid-shmem/data/data/com.termux/files/usr/lib
+          cp "$(readlink -f "$S/libandroid-shmem.so")" "$JNI/libandroid-shmem.so"
           chmod 755 "$JNI"/*.so
+          echo "--- libandroid-shmem dependencies ---"; readelf -d "$JNI/libandroid-shmem.so" | grep NEEDED || true
           echo "--- proot dynamic dependencies ---"; readelf -d "$JNI/libproot.so" | grep NEEDED || true
-          if readelf -d "$JNI/libproot.so" | grep NEEDED | grep -Ev 'libc\.so|libdl\.so|libm\.so|libtalloc\.so|liblog\.so'; then
+          if readelf -d "$JNI/libproot.so" | grep NEEDED | grep -Ev 'libc\.so|libdl\.so|libm\.so|libtalloc\.so|libandroid-shmem\.so|liblog\.so'; then
             echo "::error::proot needs an unexpected shared library (listed above)."; exit 1
           fi
 
@@ -145,7 +148,7 @@ jobs:
           echo "APK size: $MB MB"
           [ "$SIZE" -le $((45*1024*1024)) ] || { echo "::error::APK is $MB MB (limit 45 MB)"; exit 1; }
           LIST=$(unzip -Z1 "$APK")
-          for need in lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so lib/arm64-v8a/libtalloc.so lib/arm64-v8a/libtermux.so assets/rootfs.tar.gz; do
+          for need in lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so lib/arm64-v8a/libtalloc.so lib/arm64-v8a/libandroid-shmem.so lib/arm64-v8a/libtermux.so assets/rootfs.tar.gz; do
             echo "$LIST" | grep -qx "$need" || { echo "::error::missing in APK: $need"; exit 1; }
           done
           if echo "$LIST" | grep '^lib/' | grep -v '^lib/arm64-v8a/'; then echo "::error::non-arm64 libs found"; exit 1; fi
