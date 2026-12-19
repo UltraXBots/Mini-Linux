@@ -1,0 +1,161 @@
+name: Build MiniLinux APK
+
+on:
+  push:
+    paths: ['*.zip', '*.ZIP', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ---------- 1. find + validate + extract the uploaded ZIP (runner only, nothing is committed) ----------
+      - name: Locate and validate project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob nocaseglob
+          cands=(*.zip)
+          [ ${#cands[@]} -gt 0 ] || { echo "::error::No .zip file found in the repository root. Upload your project ZIP there."; exit 1; }
+          CHOSEN=""
+          while IFS= read -r f; do
+            ok=1
+            unzip -tqq "$f" >/dev/null 2>&1 || { echo "Skipping $f (corrupt)"; continue; }
+            if unzip -Z1 "$f" | grep -Eq '(^/|(^|/)\.\.(/|$)|\\)'; then echo "::warning::Skipping $f (unsafe paths)"; continue; fi
+            if ! unzip -Z1 "$f" | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then echo "Skipping $f (no settings.gradle[.kts])"; continue; fi
+            CHOSEN="$f"; break
+          done < <(for f in "${cands[@]}"; do echo "$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0) $f"; done | sort -rn | cut -d' ' -f2-)
+          [ -n "$CHOSEN" ] || { echo "::error::No valid project ZIP found (must be intact, safe, and contain settings.gradle[.kts])."; exit 1; }
+          echo "Using ZIP: $CHOSEN"
+          SRC="$RUNNER_TEMP/src"; rm -rf "$SRC"; mkdir -p "$SRC"
+          unzip -q "$CHOSEN" -d "$SRC"
+          if find "$SRC" -type l | grep -q .; then echo "::error::ZIP contains symlinks, refusing to build."; exit 1; fi
+          PROJ=$(find "$SRC" -maxdepth 3 -name 'settings.gradle*' -printf '%h\n' | head -1)
+          [ -n "$PROJ" ] || { echo "::error::settings.gradle not found after extraction"; exit 1; }
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+
+      # ---------- 2. toolchain ----------
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" >/dev/null
+
+      # ---------- 3. fetch real components at build time ----------
+      - name: Fetch Termux terminal libraries (Apache-2.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.118.0 https://github.com/termux/termux-app "$RUNNER_TEMP/termux-app"
+          cd "$PROJ"
+          for m in terminal-emulator terminal-view; do
+            rm -rf "$m/src"; cp -r "$RUNNER_TEMP/termux-app/$m/src" "$m/src"
+            rm -rf "$m/src/test" "$m/src/androidTest"
+            printf '<manifest/>' > "$m/src/main/AndroidManifest.xml"
+          done
+          test -f terminal-emulator/src/main/jni/Android.mk
+
+      - name: Fetch PRoot (Termux build, sha256-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"; rm -rf pr; mkdir pr; cd pr
+          IDX=https://packages.termux.dev/apt/termux-main
+          curl -fsSL "$IDX/dists/stable/main/binary-aarch64/Packages" -o Packages
+          pkginfo() { awk -v p="$1" -v key="$2" 'BEGIN{RS="";FS="\n"} { ok=0; val=""; for(i=1;i<=NF;i++){ if($i=="Package: "p) ok=1; if(index($i,key": ")==1) val=substr($i,length(key)+3) } if(ok){print val; exit} }' Packages; }
+          for pkg in proot libtalloc; do
+            F=$(pkginfo $pkg Filename); H=$(pkginfo $pkg SHA256)
+            [ -n "$F" ] && [ -n "$H" ] || { echo "::error::package $pkg not found in Termux index"; exit 1; }
+            curl -fsSL "$IDX/$F" -o $pkg.deb
+            echo "$H  $pkg.deb" | sha256sum -c -
+            mkdir x-$pkg; (cd x-$pkg && ar x ../$pkg.deb && tar -xf data.tar.* )
+          done
+          U=x-proot/data/data/com.termux/files/usr
+          T=x-libtalloc/data/data/com.termux/files/usr/lib
+          JNI="$PROJ/app/src/main/jniLibs/arm64-v8a"; mkdir -p "$JNI"
+          cp "$U/bin/proot" "$JNI/libproot.so"
+          cp "$U/libexec/proot/loader" "$JNI/libproot-loader.so"
+          cp "$(readlink -f "$(ls $T/libtalloc.so* | head -1)")" "$JNI/libtalloc.so"
+          chmod 755 "$JNI"/*.so
+          echo "--- proot dynamic dependencies ---"; readelf -d "$JNI/libproot.so" | grep NEEDED || true
+          if readelf -d "$JNI/libproot.so" | grep NEEDED | grep -Ev 'libc\.so|libdl\.so|libm\.so|libtalloc\.so|liblog\.so'; then
+            echo "::error::proot needs an unexpected shared library (listed above)."; exit 1
+          fi
+
+      - name: Fetch Alpine minirootfs (sha256-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"; rm -rf alp; mkdir alp; cd alp
+          U=https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/aarch64
+          F=$(curl -fsSL "$U/latest-releases.yaml" | grep -o 'alpine-minirootfs-[0-9.]*-aarch64\.tar\.gz' | head -1)
+          [ -n "$F" ] || { echo "::error::could not resolve Alpine minirootfs"; exit 1; }
+          curl -fsSLO "$U/$F"; curl -fsSLO "$U/$F.sha256"
+          sha256sum -c "$F.sha256"
+          mkdir -p "$PROJ/app/src/main/assets"
+          gzip -dc "$F" | gzip -9n > "$PROJ/app/src/main/assets/rootfs.tar.gz"   # recompress at max level
+          ls -l "$PROJ/app/src/main/assets/rootfs.tar.gz"
+
+      # ---------- 4. signing key (stable if you add the secrets, otherwise a temporary one) ----------
+      - name: Prepare signing key
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PW: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_AL: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/minilinux.jks"
+          if [ -n "${KS_B64:-}" ] && [ -n "${KS_PW:-}" ] && [ -n "${KS_AL:-}" ]; then
+            echo "$KS_B64" | base64 -d > "$KS"; PW="$KS_PW"; AL="$KS_AL"
+          else
+            echo "::notice::No signing secrets set; using a temporary key (each build has a different signature, so uninstall the old app before installing a new build)."
+            PW=$(openssl rand -hex 12); AL=minilinux
+            keytool -genkeypair -keystore "$KS" -storepass "$PW" -keypass "$PW" -alias $AL -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MiniLinux" >/dev/null 2>&1
+          fi
+          echo "ML_KS=$KS" >> "$GITHUB_ENV"; echo "ML_KS_PASS=$PW" >> "$GITHUB_ENV"; echo "ML_KS_ALIAS=$AL" >> "$GITHUB_ENV"
+          echo "::add-mask::$PW"
+
+      # ---------- 5. test + build ----------
+      - name: Unit tests and release build
+        shell: bash
+        run: gradle -p "$PROJ" --no-daemon :app:testDebugUnitTest :app:assembleRelease
+
+      # ---------- 6. validate APK ----------
+      - name: Validate APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(ls "$PROJ"/app/build/outputs/apk/release/*.apk | head -1)
+          [ -f "$APK" ] || { echo "::error::APK not produced"; exit 1; }
+          SIZE=$(stat -c %s "$APK"); MB=$(awk "BEGIN{printf \"%.2f\", $SIZE/1048576}")
+          echo "APK size: $MB MB"
+          [ "$SIZE" -le $((45*1024*1024)) ] || { echo "::error::APK is $MB MB (limit 45 MB)"; exit 1; }
+          LIST=$(unzip -Z1 "$APK")
+          for need in lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so lib/arm64-v8a/libtalloc.so lib/arm64-v8a/libtermux.so assets/rootfs.tar.gz; do
+            echo "$LIST" | grep -qx "$need" || { echo "::error::missing in APK: $need"; exit 1; }
+          done
+          if echo "$LIST" | grep '^lib/' | grep -v '^lib/arm64-v8a/'; then echo "::error::non-arm64 libs found"; exit 1; fi
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$APK"
+          mkdir -p out; cp "$APK" out/MiniLinux.apk
+          echo "### MiniLinux APK: $MB MB" >> "$GITHUB_STEP_SUMMARY"
+          echo "Contents verified (arm64 only, PRoot + loader + rootfs present). Runtime behaviour on a device is NOT verified by CI." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiniLinux-apk
+          path: out/MiniLinux.apk
+          if-no-files-found: error
