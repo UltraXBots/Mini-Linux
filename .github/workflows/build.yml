@@ -109,8 +109,8 @@ jobs:
           curl -fsSLO "$U/$F"; curl -fsSLO "$U/$F.sha256"
           sha256sum -c "$F.sha256"
           mkdir -p "$PROJ/app/src/main/assets"
-          gzip -dc "$F" | gzip -9n > "$PROJ/app/src/main/assets/rootfs.tar.gz"   # recompress at max level
-          ls -l "$PROJ/app/src/main/assets/rootfs.tar.gz"
+          gzip -dc "$F" | gzip -9n > "$PROJ/app/src/main/assets/rootfs.dat"   # recompress at max level
+          ls -l "$PROJ/app/src/main/assets/rootfs.dat"
 
       # ---------- 4. signing key (stable if you add the secrets, otherwise a temporary one) ----------
       - name: Prepare signing key
@@ -154,7 +154,7 @@ jobs:
           for need in lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so lib/arm64-v8a/libtalloc.so lib/arm64-v8a/libandroid-shmem.so lib/arm64-v8a/libtermux.so; do
             grep -qxF "$need" <<< "$LIST" || { echo "::error::missing in APK: $need"; exit 1; }
           done
-          if ! grep -qE '^assets/rootfs\.tar\.gz$' <<< "$LIST"; then
+          if ! grep -qE '^assets/rootfs\.dat$' <<< "$LIST"; then
             echo "::error::rootfs asset not found in APK (see the entries listed above)"; exit 1
           fi
           if grep '^lib/' <<< "$LIST" | grep -v '^lib/arm64-v8a/'; then echo "::error::non-arm64 libs found"; exit 1; fi
