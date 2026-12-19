@@ -148,10 +148,16 @@ jobs:
           echo "APK size: $MB MB"
           [ "$SIZE" -le $((45*1024*1024)) ] || { echo "::error::APK is $MB MB (limit 45 MB)"; exit 1; }
           LIST=$(unzip -Z1 "$APK")
-          for need in lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so lib/arm64-v8a/libtalloc.so lib/arm64-v8a/libandroid-shmem.so lib/arm64-v8a/libtermux.so assets/rootfs.tar.gz; do
-            echo "$LIST" | grep -qx "$need" || { echo "::error::missing in APK: $need"; exit 1; }
+          echo "--- APK entries (assets/ and lib/) ---"
+          unzip -lv "$APK" | grep -E ' (assets|lib)/' || true
+          echo "--- source asset ---"; ls -l "$PROJ/app/src/main/assets/" || true
+          for need in lib/arm64-v8a/libproot.so lib/arm64-v8a/libproot-loader.so lib/arm64-v8a/libtalloc.so lib/arm64-v8a/libandroid-shmem.so lib/arm64-v8a/libtermux.so; do
+            grep -qxF "$need" <<< "$LIST" || { echo "::error::missing in APK: $need"; exit 1; }
           done
-          if echo "$LIST" | grep '^lib/' | grep -v '^lib/arm64-v8a/'; then echo "::error::non-arm64 libs found"; exit 1; fi
+          if ! grep -qE '^assets/rootfs\.tar\.gz$' <<< "$LIST"; then
+            echo "::error::rootfs asset not found in APK (see the entries listed above)"; exit 1
+          fi
+          if grep '^lib/' <<< "$LIST" | grep -v '^lib/arm64-v8a/'; then echo "::error::non-arm64 libs found"; exit 1; fi
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$APK"
           mkdir -p out; cp "$APK" out/MiniLinux.apk
           echo "### MiniLinux APK: $MB MB" >> "$GITHUB_STEP_SUMMARY"
