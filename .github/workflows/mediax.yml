@@ -147,10 +147,19 @@ jobs:
           echo "ML_KS=$KS" >> "$GITHUB_ENV"; echo "ML_KS_PASS=$PW" >> "$GITHUB_ENV"; echo "ML_KS_ALIAS=$AL" >> "$GITHUB_ENV"
           echo "::add-mask::$PW"
 
+      - name: Keep a copy of the signing key (private to this repository)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaX-signing-key
+          path: ~/.mediax-signing
+          retention-days: 90
+          if-no-files-found: ignore
+
       # ---------- 5. test + build ----------
       - name: Unit tests and release build
         shell: bash
-        run: gradle -p "$PROJ" --no-daemon :app:testDebugUnitTest :app:assembleRelease
+        run: gradle -p "$PROJ" --no-daemon -Pvc=$((1000 + ${{ github.run_number }})) :app:testDebugUnitTest :app:assembleRelease
 
       # ---------- 6. validate APK ----------
       - name: Validate APK
